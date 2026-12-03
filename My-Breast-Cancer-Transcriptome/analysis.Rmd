@@ -1,0 +1,141 @@
+---
+title: "Human Breast Cancer Transcriptome Analysis"
+output:
+  github_document:
+    toc: true
+    fig_width: 9
+    fig_height: 6
+params:
+  max_pairs: 20
+---
+
+# 1. Research Purpose 研究目的
+Compare paired breast tumor and adjacent normal tissue and identify transcriptional changes and enriched pathways.
+
+# 2. Data set 資料集
+TCGA-BRCA STAR raw RNA-seq counts. Compare primary tumor and adjacent normal tissue from the same patients. This exploratory subset is not representative of every breast cancer subtype.
+
+# 3. Analysis strategy 分析策略
+Download raw counts → filter low counts → paired DESeq2 → PCA/volcano/heatmap → GO BP/MF/CC and KEGG over-representation → Hallmark FGSEA.
+
+```{r setup, message=FALSE}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(DESeq2)
+library(ggplot2)
+library(pheatmap)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(fgsea)
+library(msigdbr)
+library(enrichplot)
+knitr::opts_chunk$set(fig.path="figure-gfm/", dpi=150, error=FALSE)
+set.seed(42)
+dir.create('results', showWarnings=FALSE)
+```
+
+## Data acquisition and matched sample selection
+
+```{r}
+q <- GDCquery(project='TCGA-BRCA', data.category='Transcriptome Profiling',
+ data.type='Gene Expression Quantification', workflow.type='STAR - Counts',
+ sample.type=c('Primary Tumor','Solid Tissue Normal'))
+a <- getResults(q)
+b <- as.character(a$cases)
+stopifnot(length(b)==nrow(a), all(nchar(b)>=15))
+patient <- substr(b,1,12)
+type <- substr(b,14,15)
+pairs <- sort(intersect(patient[type=='01'],patient[type=='11']))
+stopifnot(length(pairs)>=3)
+pairs <- sort(sample(pairs,min(length(pairs),params$max_pairs)))
+barcodes <- unlist(lapply(pairs,function(p) c(sort(b[patient==p & type=='01'])[1],sort(b[patient==p & type=='11'])[1])))
+q <- GDCquery(project='TCGA-BRCA', data.category='Transcriptome Profiling',
+ data.type='Gene Expression Quantification', workflow.type='STAR - Counts', barcode=barcodes)
+GDCdownload(q, files.per.chunk=10)
+se <- GDCprepare(q)
+counts <- assay(se,'unstranded')
+meta <- data.frame(patient=factor(substr(colnames(counts),1,12)),
+ group=factor(ifelse(substr(colnames(counts),14,15)=='01','Tumor','Normal'),levels=c('Normal','Tumor')),row.names=colnames(counts))
+stopifnot(all(substr(colnames(counts),14,15) %in% c('01','11')),all(table(meta$patient,meta$group)==1))
+table(meta$group)
+write.csv(meta,'results/samples.csv')
+```
+
+## Differential expression and PCA
+
+```{r}
+dds <- DESeqDataSetFromMatrix(counts,meta,design=~patient+group)
+dds <- dds[rowSums(counts(dds)>=10)>=3,]
+dds <- DESeq(dds)
+vs <- varianceStabilizingTransformation(dds,blind=FALSE)
+plotPCA(vs,intgroup='group')
+r <- as.data.frame(results(dds,contrast=c('group','Tumor','Normal')))
+r$ensembl <- sub('\\..*$','',rownames(r))
+r$significant <- !is.na(r$padj) & r$padj<0.05 & abs(r$log2FoldChange)>1
+write.csv(r,'results/DEGs.csv')
+ggplot(r,aes(log2FoldChange,-log10(pmax(padj,1e-300)),color=significant))+geom_point(alpha=.5)+theme_bw()
+idx <- head(order(r$padj,na.last=NA),50)
+pheatmap(assay(vs)[idx,,drop=FALSE],scale='row',annotation_col=meta['group'],show_rownames=FALSE)
+```
+
+## GO and KEGG enrichment
+
+```{r}
+map <- AnnotationDbi::mapIds(org.Hs.eg.db,keys=unique(r$ensembl),column='ENTREZID',keytype='ENSEMBL',multiVals='asNA')
+r$entrez <- unname(map[r$ensembl])
+universe <- unique(na.omit(r$entrez[!is.na(r$padj)]))
+write.csv(r,'results/DEGs_annotated.csv')
+for (direction in c('Up','Down')) {
+  sel <- r$significant & if(direction=='Up') r$log2FoldChange>1 else r$log2FoldChange< -1
+  genes <- unique(na.omit(r$entrez[sel]))
+  if(length(genes)==0) next
+  objects <- setNames(lapply(c('BP','MF','CC'), function(o) enrichGO(genes, universe=universe, OrgDb=org.Hs.eg.db, ont=o, pAdjustMethod='BH')), c('GO_BP','GO_MF','GO_CC'))
+  objects[['KEGG']] <- enrichKEGG(genes,universe=universe,organism='hsa',pAdjustMethod='BH')
+  for(nm in names(objects)) {
+    obj <- objects[[nm]]
+    if(!is.null(obj)) {
+      tab <- as.data.frame(obj)
+      write.csv(tab,paste0('results/',nm,'_',direction,'.csv'),row.names=FALSE)
+      if(nrow(tab)>0) print(dotplot(obj,showCategory=10)+ggtitle(paste(nm,direction)))
+      else cat(nm, direction, ': no enriched terms at specified cutoffs.\n')
+    }
+  }
+}
+```
+
+## Hallmark FGSEA
+
+```{r}
+h <- msigdbr(species='Homo sapiens',collection='H')
+pathways <- split(as.character(h$ncbi_gene),h$gs_name)
+z <- r[is.finite(r$stat) & !is.na(r$entrez),]
+z <- z[order(abs(z$stat),decreasing=TRUE),]
+z <- z[!duplicated(z$entrez),]
+stats <- sort(setNames(z$stat,z$entrez),decreasing=TRUE)
+f <- fgseaMultilevel(pathways,stats,minSize=15,maxSize=500)
+f <- f[order(f$padj),]
+ft <- as.data.frame(f)
+ft$leadingEdge <- vapply(ft$leadingEdge,paste,collapse=';',FUN.VALUE=character(1))
+write.csv(ft,'results/FGSEA.csv',row.names=FALSE)
+if(nrow(f)>0) {
+  print(ggplot(head(f,15),aes(reorder(pathway,NES),NES,fill=NES>0))+geom_col()+coord_flip()+theme_bw())
+  sig <- f[!is.na(f$padj) & f$padj < 0.05,]
+  for (direction in c(-1,1)) {
+    candidates <- sig[sign(sig$NES)==direction,]
+    if(nrow(candidates)>0) print(plotEnrichment(pathways[[candidates$pathway[1]]],stats)+ggtitle(candidates$pathway[1]))
+  }
+}
+```
+
+# 4. Results and Interpretation 結果與解讀
+
+```{r}
+knitr::kable(data.frame(Pairs=nlevels(meta$patient), Tested_genes=nrow(r), Up=sum(r$significant & r$log2FoldChange>1), Down=sum(r$significant & r$log2FoldChange< -1)))
+```
+
+# 5. Conclusion and limitations 結論與限制
+Report actual sample counts, significant genes, adjusted p-values and enrichment direction after running. Positive NES indicates enrichment toward tumor-associated expression. Enrichment is associative, not proof of causation. A small matched subset limits generalizability.
+
+```{r}
+sessionInfo()
+```
